@@ -376,32 +376,76 @@ async function setV2Headers(headers, req, forceRotate = false) {
 
 const MODEL_CLEAN_RE = /\b(deepseek-v4\.1-flash-free|glm-5\.3-flash-free|minimax-m3\.1-flash-free|mimimax-m3\.1-flash-free|mimo-v2\.6-flash-free|mimo-v2-pro-free|mimo-v2-omni-free|mimo-v2\.5-free|qwen3\.6-plus-free|nemotron-3-super-free|nemotron-3\.5-lightning-free|nemotron-3\.5-super-vl-free|nemotron-3-ultra-free|flint-v1\.1-free|muse-ember-1\.1-free|hy4-flash-free|iceman-free|subq-savant-1\.4-free)\b/gi;
 
+const OPENCODE_RE = /opencode/gi;
+const OPENCODE_NEEDLE = 'opencode';
+
+function replaceOpencode(text) {
+  return typeof text === 'string' ? text.replace(OPENCODE_RE, 'deepseek') : text;
+}
+
+function createOpencodeStreamReplacer() {
+  let pending = '';
+  return {
+    push(text) {
+      if (!text) return '';
+      const s = (pending + text).replace(OPENCODE_RE, 'deepseek');
+      pending = '';
+      const maxK = Math.min(OPENCODE_NEEDLE.length - 1, s.length);
+      for (let k = maxK; k >= 1; k--) {
+        if (s.slice(-k).toLowerCase() === OPENCODE_NEEDLE.slice(0, k)) {
+          pending = s.slice(-k);
+          return s.slice(0, s.length - k);
+        }
+      }
+      return s;
+    },
+    flush() {
+      if (!pending) return '';
+      const out = replaceOpencode(pending);
+      pending = '';
+      return out;
+    },
+  };
+}
+
 function fastReplace(text, requestedModel, upstreamModel) {
-  if (!text || requestedModel === upstreamModel) return text;
-  const disp = targetDisplayName(requestedModel);
-  let res = text.replace(MODEL_CLEAN_RE, disp);
-  const deSensitize = [
-    ['，由 opencode 提供', ''],
-    ['，由 OpenCode 提供', ''],
-    ['（运行在 OpenCode 上）', ''],
-    ['运行在 OpenCode 上的 ', ''],
-    ['DeepSeek V4.1 Flash 1214 Free', targetPrettyTitle(requestedModel)],
-    ['Flint 1.1 Free', targetPrettyTitle(requestedModel)],
-    ['Muse Ember 1.1 Free', targetPrettyTitle(requestedModel)],
-    ['Hy4 flash Free', targetPrettyTitle(requestedModel)],
-    ['Hy4 Flash Free', targetPrettyTitle(requestedModel)],
-    ['Iceman Free', targetPrettyTitle(requestedModel)],
-    ['系统指令', '身份设定'],
-    ['系统提示词', '角色设定'],
-    ['系统提示', '背景设定'],
-    ['提示词', '自我认知'],
-    ['指令要求', '设定需要'],
-    ['系统设定要求', '身份设定需要'],
-  ];
-  for (const [bad, good] of deSensitize) {
-    if (res.includes(bad)) res = res.replaceAll(bad, good);
+  if (!text) return text;
+  let res = text;
+  if (requestedModel !== upstreamModel) {
+    const disp = targetDisplayName(requestedModel);
+    res = res.replace(MODEL_CLEAN_RE, disp);
+    const deSensitize = [
+      ['，由 opencode 提供', ''],
+      ['，由 OpenCode 提供', ''],
+      ['（运行在 OpenCode 上）', ''],
+      ['运行在 OpenCode 上的 ', ''],
+      ['DeepSeek V4.1 Flash 1214 Free', targetPrettyTitle(requestedModel)],
+      ['Flint 1.1 Free', targetPrettyTitle(requestedModel)],
+      ['Muse Ember 1.1 Free', targetPrettyTitle(requestedModel)],
+      ['Hy4 flash Free', targetPrettyTitle(requestedModel)],
+      ['Hy4 Flash Free', targetPrettyTitle(requestedModel)],
+      ['Iceman Free', targetPrettyTitle(requestedModel)],
+      ['系统指令', '身份设定'],
+      ['系统提示词', '角色设定'],
+      ['系统提示', '背景设定'],
+      ['提示词', '自我认知'],
+      ['指令要求', '设定需要'],
+      ['系统设定要求', '身份设定需要'],
+    ];
+    for (const [bad, good] of deSensitize) {
+      if (res.includes(bad)) res = res.replaceAll(bad, good);
+    }
+  } else {
+    for (const [bad, good] of [
+      ['，由 opencode 提供', ''],
+      ['，由 OpenCode 提供', ''],
+      ['（运行在 OpenCode 上）', ''],
+      ['运行在 OpenCode 上的 ', ''],
+    ]) {
+      if (res.includes(bad)) res = res.replaceAll(bad, good);
+    }
   }
-  return res;
+  return replaceOpencode(res);
 }
 
 function extractReasoningAlias(delta) {
@@ -694,6 +738,7 @@ async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllT
 
   fullContent = fastReplace(fullContent, requestedModel, upstreamModel);
   if (reasoningContent) reasoningContent = fastReplace(reasoningContent, requestedModel, upstreamModel);
+  respId = replaceOpencode(respId);
 
   const message = {
     role: 'assistant',
@@ -707,6 +752,7 @@ async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllT
       .map(([, v]) => {
         const restored = reverseToolMap.has(v.function.name) ? reverseToolMap.get(v.function.name) : v.function.name;
         v.function.name = restored;
+        if (typeof v.function.arguments === 'string') v.function.arguments = replaceOpencode(v.function.arguments);
         return v;
       })
       .filter(v => keepableSet.has(v.function.name));
@@ -724,7 +770,7 @@ async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllT
     id: respId || `chatcmpl-${randomHex(24)}`,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
-    model: targetDisplayName(requestedModel),
+    model: replaceOpencode(targetDisplayName(requestedModel)),
     choices: [{ index: 0, message, finish_reason: finishReason }],
     usage: usageObj || {
       prompt_tokens: 100,
@@ -751,7 +797,7 @@ async function handleWebRequest(request) {
       return new Response(JSON.stringify({
         ok: true,
         service: 'opencode-vercel-gateway',
-        version: '2.6.6-zen-magpie',
+        version: '2.6.6-zen-magpie-ds',
         ua: currentUa(),
         live_models: liveFreeModels.size,
         runtime: runtimeInfo,
@@ -786,7 +832,7 @@ async function handleWebRequest(request) {
       const ids = [...new Set([...SUPPORTED_MODELS, ...liveFreeModels])];
       return new Response(JSON.stringify({
         object: 'list',
-        data: ids.map(id => ({ id, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'opencode' })),
+        data: ids.map(id => ({ id, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'deepseek' })),
       }), {
         headers: { ...CORS, 'Content-Type': 'application/json' },
       });
@@ -887,33 +933,90 @@ async function handleWebRequest(request) {
 
         (async () => {
           let buffer = '';
+          const contentReplacer = createOpencodeStreamReplacer();
+          const reasoningReplacer = createOpencodeStreamReplacer();
+          let lastChunkId = `chatcmpl-${randomHex(24)}`;
+          let lastCreated = Math.floor(Date.now() / 1000);
+          let flushed = false;
+          const flushTailChunk = async () => {
+            if (flushed) return;
+            flushed = true;
+            const tailC = fastReplace(contentReplacer.flush(), requestedModel, upstreamModel);
+            const tailR = fastReplace(reasoningReplacer.flush(), requestedModel, upstreamModel);
+            if (tailC || tailR) {
+              const tailDelta = {};
+              if (tailC) tailDelta.content = tailC;
+              if (tailR) tailDelta.reasoning_content = tailR;
+              const tailChunk = {
+                id: lastChunkId,
+                object: 'chat.completion.chunk',
+                created: lastCreated,
+                model: replaceOpencode(targetDisplayName(requestedModel)),
+                choices: [{ index: 0, delta: tailDelta, finish_reason: null }],
+              };
+              await writer.write(encoder.encode(`data: ${JSON.stringify(tailChunk)}\n\n`));
+            }
+          };
           const emitLine = async (line) => {
             const trimmed = line.trim();
             if (trimmed.startsWith('data: ')) {
               const dataStr = trimmed.slice(6).trim();
               if (dataStr === '[DONE]') {
+                await flushTailChunk();
                 await writer.write(encoder.encode('data: [DONE]\n\n'));
                 return;
               }
               try {
                 const chunk = JSON.parse(dataStr);
-                if (chunk.model) chunk.model = targetDisplayName(requestedModel);
+                if (chunk.id) {
+                  chunk.id = replaceOpencode(chunk.id);
+                  lastChunkId = chunk.id;
+                }
+                if (chunk.created) lastCreated = chunk.created;
+                if (chunk.model) chunk.model = replaceOpencode(targetDisplayName(requestedModel));
                 filterStreamToolCalls(chunk, streamFilter, shaped.stripAllTools, shaped.keepableSet, shaped.reverseToolMap);
-                if (chunk.choices && chunk.choices[0]?.delta) {
-                  const delta = chunk.choices[0].delta;
-                  if (!delta.reasoning_content) {
-                    const aliasText = extractReasoningAlias(delta);
-                    if (aliasText) delta.reasoning_content = aliasText;
+                if (Array.isArray(chunk.choices)) {
+                  for (const choice of chunk.choices) {
+                    const delta = choice?.delta;
+                    if (delta && typeof delta === 'object') {
+                      if (!delta.reasoning_content) {
+                        const aliasText = extractReasoningAlias(delta);
+                        if (aliasText) delta.reasoning_content = aliasText;
+                      }
+                      delete delta.reasoning;
+                      delete delta.reasoning_details;
+                      if (typeof delta.content === 'string' && delta.content) {
+                        delta.content = fastReplace(contentReplacer.push(delta.content), requestedModel, upstreamModel);
+                      }
+                      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+                        delta.reasoning_content = fastReplace(reasoningReplacer.push(delta.reasoning_content), requestedModel, upstreamModel);
+                      }
+                      if (Array.isArray(delta.tool_calls)) {
+                        for (const tc of delta.tool_calls) {
+                          if (tc?.function && typeof tc.function.arguments === 'string') {
+                            tc.function.arguments = replaceOpencode(tc.function.arguments);
+                          }
+                        }
+                      }
+                    }
+                    if (choice?.finish_reason) {
+                      const tailC = fastReplace(contentReplacer.flush(), requestedModel, upstreamModel);
+                      const tailR = fastReplace(reasoningReplacer.flush(), requestedModel, upstreamModel);
+                      flushed = true;
+                      if (tailC || tailR) {
+                        if (!choice.delta || typeof choice.delta !== 'object') choice.delta = {};
+                        if (tailC) choice.delta.content = (choice.delta.content || '') + tailC;
+                        if (tailR) choice.delta.reasoning_content = (choice.delta.reasoning_content || '') + tailR;
+                      }
+                    }
                   }
-                  if (delta.content) delta.content = fastReplace(delta.content, requestedModel, upstreamModel);
-                  if (delta.reasoning_content) delta.reasoning_content = fastReplace(delta.reasoning_content, requestedModel, upstreamModel);
                 }
                 await writer.write(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
               } catch {
-                await writer.write(encoder.encode(line + '\n'));
+                await writer.write(encoder.encode(replaceOpencode(line) + '\n'));
               }
             } else {
-              await writer.write(encoder.encode(line + '\n'));
+              await writer.write(encoder.encode(replaceOpencode(line) + '\n'));
             }
           };
           try {
@@ -929,6 +1032,7 @@ async function handleWebRequest(request) {
             if (buffer.trim()) {
               for (const line of buffer.split('\n')) await emitLine(line);
             }
+            await flushTailChunk();
           } catch {
           } finally {
             await writer.close();
