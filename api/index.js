@@ -1,4 +1,4 @@
-// OpenCode Vercel Gateway (9router v2.6.4 Spec + Bun TLS Fingerprint + WARP Bridge Fallback)
+// OpenCode Vercel Gateway (9router v2.6.4 + 12errh/zen-proxy & magpie Resilience)
 export const maxDuration = 300;
 
 const UPSTREAM = 'https://opencode.ai';
@@ -6,89 +6,139 @@ const WARP_BRIDGE = 'https://api.359896.xyz/oc-warp';
 const AUTH_KEY = 'sk-mimo';
 const MIN_REASONING_BUDGET = 5120;
 const DEFAULT_COMPLETION_LIMIT = 32000;
+const UA_REFRESH_MS = 6 * 60 * 60 * 1000;
+const MODELS_REFRESH_MS = 10 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const IDENTITY_POOL_MAX = 500;
+
+const DEFAULT_FALLBACK_POOL = [
+  'deepseek-v4.1-flash-free',
+  'mimo-v2.6-flash-free',
+  'muse-ember-1.1-free',
+  'flint-v1.1-free',
+  'hy4-flash-free',
+  'nemotron-3.5-super-vl-free',
+  'iceman-free',
+  'nemotron-3.5-lightning-free',
+  'big-pickle',
+];
+
+const MODEL_ALIASES = {
+  'deepseek-v4.1-flash': 'deepseek-v4.1-flash-free',
+  'deepseek-v4.1': 'deepseek-v4.1-flash-free',
+  'deepseek-v4-flash': 'deepseek-v4.1-flash-free',
+  'deepseek-v4-flash-free': 'deepseek-v4.1-flash-free',
+  'deepseek-chat': 'deepseek-v4.1-flash-free',
+  'deepseek-reasoner': 'deepseek-v4.1-flash-free',
+  'deepseek-v3': 'deepseek-v4.1-flash-free',
+  'deepseek-r1': 'deepseek-v4.1-flash-free',
+  'mimo-v2.6-flash': 'mimo-v2.6-flash-free',
+  'mimo-v2.6': 'mimo-v2.6-flash-free',
+  'mimo-v2.5': 'mimo-v2.6-flash-free',
+  'mimo-v2.5-free': 'mimo-v2.6-flash-free',
+  'glm-5.3-flash': 'flint-v1.1-free',
+  'glm-5.3-flash-free': 'flint-v1.1-free',
+  'glm-5.3': 'flint-v1.1-free',
+  'mimimax-m3.1-flash': 'nemotron-3.5-super-vl-free',
+  'minimax-m3.1-flash': 'nemotron-3.5-super-vl-free',
+  'minimax-m3.1-flash-free': 'nemotron-3.5-super-vl-free',
+  'minimax-m3.1': 'nemotron-3.5-super-vl-free',
+  'minimax-m2.5': 'nemotron-3.5-super-vl-free',
+  'minimax-m2.5-free': 'nemotron-3.5-super-vl-free',
+  'mimo-v2.6-pro': 'muse-ember-1.1-free',
+  'mimo-v2.5-pro': 'muse-ember-1.1-free',
+  'mimo-v2-pro': 'muse-ember-1.1-free',
+  'mimo-v2-pro-free': 'muse-ember-1.1-free',
+  'mimo-v2-omni': 'muse-ember-1.1-free',
+  'mimo-v2-omni-free': 'muse-ember-1.1-free',
+  'muse-spark-1.3': 'muse-ember-1.1-free',
+  'muse-spark-1.3-contributor-free': 'muse-ember-1.1-free',
+  'muse-spark': 'muse-ember-1.1-free',
+  'qwen3.6-plus': 'hy4-flash-free',
+  'qwen3.6-plus-free': 'hy4-flash-free',
+  'space-bunny': 'hy4-flash-free',
+  'space-bunny-free': 'hy4-flash-free',
+  'nemotron-3-super': 'nemotron-3.5-lightning-free',
+  'nemotron-3-super-free': 'nemotron-3.5-lightning-free',
+  'nemotron-3-ultra': 'nemotron-3.5-super-vl-free',
+  'nemotron-3.5-lightning': 'nemotron-3.5-lightning-free',
+  'beam-free': 'hy4-flash-free',
+};
+
+const SUPPORTED_MODELS = [
+  ...new Set([...Object.keys(MODEL_ALIASES), ...DEFAULT_FALLBACK_POOL, 'subq-savant-1.4-free']),
+];
 
 const callLogs = [];
 function addLog(msg) {
   callLogs.push(msg);
-  if (callLogs.length > 500) {
-    callLogs.shift();
-  }
+  if (callLogs.length > 500) callLogs.shift();
 }
 
-const ACTIVE_NATIVE_FREE_MODELS = new Set([
-  'deepseek-v4.1-flash-free',
-  'mimo-v2.6-flash-free',
-  'big-pickle',
-  'flint-v1.1-free',
-  'hy4-flash-free',
-  'iceman-free',
-  'muse-ember-1.1-free',
-  'nemotron-3.5-lightning-free',
-  'nemotron-3.5-super-vl-free',
-  'subq-savant-1.4-free',
-]);
+// Auto-UA & live model catalog cache (modeled on 12errh/zen-proxy)
+let currentCliVersion = '2.6.6';
+let uaLastCheckedAt = 0;
+let uaRefreshInFlight = null;
 
-const SUPPORTED_MODELS = [
-  'deepseek-v4.1-flash',
-  'deepseek-v4.1-flash-free',
-  'deepseek-v4.1',
-  'deepseek-v4-flash',
-  'deepseek-v4-flash-free',
-  'deepseek-chat',
-  'deepseek-reasoner',
-  'deepseek-v3',
-  'deepseek-r1',
-  'mimo-v2.6-flash',
-  'mimo-v2.6-flash-free',
-  'mimo-v2.6',
-  'mimo-v2.6-pro',
-  'mimo-v2.5-pro',
-  'mimo-v2.5',
-  'mimo-v2.5-free',
-  'mimo-v2-pro',
-  'mimo-v2-pro-free',
-  'mimo-v2-omni',
-  'mimo-v2-omni-free',
-  'glm-5.3-flash',
-  'glm-5.3-flash-free',
-  'glm-5.3',
-  'mimimax-m3.1-flash',
-  'minimax-m3.1-flash',
-  'minimax-m3.1-flash-free',
-  'minimax-m3.1',
-  'minimax-m2.5',
-  'minimax-m2.5-free',
-  'muse-spark-1.3',
-  'muse-spark-1.3-contributor-free',
-  'muse-spark',
-  'qwen3.6-plus',
-  'qwen3.6-plus-free',
-  'space-bunny',
-  'space-bunny-free',
-  'beam-free',
-  'big-pickle',
-  'flint-v1.1-free',
-  'hy4-flash-free',
-  'iceman-free',
-  'muse-ember-1.1-free',
-  'nemotron-3-super',
-  'nemotron-3-super-free',
-  'nemotron-3-ultra',
-  'nemotron-3.5-lightning',
-  'nemotron-3.5-lightning-free',
-  'nemotron-3.5-super-vl-free',
-  'subq-savant-1.4-free',
-];
+function currentUa() {
+  return `opencode/latest/${currentCliVersion}/cli`;
+}
 
-const MODELS_LIST = {
-  object: 'list',
-  data: SUPPORTED_MODELS.map(id => ({
-    id,
-    object: 'model',
-    created: Math.floor(Date.now() / 1000),
-    owned_by: 'opencode',
-  })),
-};
+function maybeRefreshUa() {
+  const now = Date.now();
+  if (uaRefreshInFlight || (uaLastCheckedAt && now - uaLastCheckedAt < UA_REFRESH_MS)) return;
+  uaLastCheckedAt = now;
+  uaRefreshInFlight = (async () => {
+    try {
+      const res = await fetch('https://registry.npmjs.org/@opencode%2Fcli/latest', {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const v = String(data?.version || '').trim();
+        if (/^(\d+)\.(\d+)\.(\d+)$/.test(v) && Number(v.split('.')[0]) >= 2) {
+          currentCliVersion = v;
+        }
+      }
+    } catch {}
+  })().finally(() => {
+    uaRefreshInFlight = null;
+  });
+}
+
+let liveFreeModels = new Set(DEFAULT_FALLBACK_POOL);
+let modelsLastCheckedAt = 0;
+let modelsRefreshInFlight = null;
+
+function maybeRefreshLiveModels() {
+  const now = Date.now();
+  if (modelsRefreshInFlight || (modelsLastCheckedAt && now - modelsLastCheckedAt < MODELS_REFRESH_MS)) return;
+  modelsLastCheckedAt = now;
+  modelsRefreshInFlight = (async () => {
+    try {
+      const res = await fetch(`${UPSTREAM}/zen/v1/models`, {
+        headers: { 'User-Agent': currentUa() },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.ok) {
+        const parsed = await res.json();
+        const rows = Array.isArray(parsed?.data) ? parsed.data : [];
+        const next = new Set();
+        for (const m of rows) {
+          const id = String(m?.id || '').trim();
+          if (!id) continue;
+          const rec = String(m?.recommended_api || '');
+          if (rec === 'systemone' || rec === 'responses') continue;
+          if (id.endsWith('-free') || id === 'big-pickle') next.add(id);
+        }
+        if (next.size > 0) liveFreeModels = next;
+      }
+    } catch {}
+  })().finally(() => {
+    modelsRefreshInFlight = null;
+  });
+}
 
 const FAKE_PAGE = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
@@ -98,7 +148,7 @@ const FAKE_PAGE = `<!DOCTYPE html>
 h1{font-size:26px;background:linear-gradient(90deg,#667eea,#764ba2);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:16px}
 p{color:#999;line-height:1.8;font-size:14px}
 .badge{display:inline-block;background:#667eea22;color:#667eea;border:1px solid #667eea44;padding:4px 12px;border-radius:20px;font-size:12px;margin-top:20px}</style></head>
-<body><div class="card"><h1>OpenCode API Gateway</h1><p>高性能 AI API 代理服务<br>支持 DeepSeek / GLM / MiMo 全系列模型</p><span class="badge">v2.6.4-9router</span></div></body></html>`;
+<body><div class="card"><h1>OpenCode API Gateway</h1><p>高性能 AI API 代理服务<br>支持 DeepSeek / GLM / MiMo 全系列模型</p><span class="badge">v2.6.6-zen-magpie</span></div></body></html>`;
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -107,9 +157,7 @@ const CORS = {
 };
 
 function decodeB64(str) {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(str, 'base64').toString('utf-8');
-  }
+  if (typeof Buffer !== 'undefined') return Buffer.from(str, 'base64').toString('utf-8');
   return atob(str);
 }
 
@@ -124,28 +172,46 @@ const DIRECT_CALL_NOTE = "# Session tools\n" +
   "The calling client provides its own tools; call them directly by their exact names and argument schemas, and emit the tool call immediately when a request needs one.";
 
 const TITLE_OPENERS = [
-  "generate a title for this conversation",
-  "you name conversations so the user can find them later",
-  "you generate a descriptive title",
-  "whether the session title still matches the conversation",
-  "reply with a title and nothing else",
-  "reply with a title for it and nothing else",
+  'generate a title for this conversation',
+  'you name conversations so the user can find them later',
+  'you generate a descriptive title',
+  'whether the session title still matches the conversation',
+  'reply with a title and nothing else',
+  'reply with a title for it and nothing else',
 ];
 
-function resolveUpstreamModel(requested) {
+function resolveCandidates(requested) {
   const raw = String(requested || '').trim();
   const m = raw.toLowerCase();
-  if (ACTIVE_NATIVE_FREE_MODELS.has(m)) return m;
-  if (m.includes('deepseek')) return 'deepseek-v4.1-flash-free';
-  if (m === 'mimo-v2.6-flash' || m === 'mimo-v2.6' || m === 'mimo-v2.5' || m === 'mimo-v2.5-free') return 'mimo-v2.6-flash-free';
-  if (m.includes('glm')) return 'flint-v1.1-free';
-  if (m.includes('minimax') || m.includes('mimimax') || m.includes('m3.1') || m.includes('m2.5')) return 'nemotron-3.5-super-vl-free';
-  if (m.includes('mimo-v2.6-pro') || m.includes('mimo-v2.5-pro') || m.includes('mimo-v2-pro') || m.includes('mimo-v2-omni') || m.includes('muse')) return 'muse-ember-1.1-free';
-  if (m.includes('qwen') || m.includes('space-bunny') || m.includes('beam')) return 'hy4-flash-free';
-  if (m.includes('nemotron-3-ultra')) return 'nemotron-3.5-super-vl-free';
-  if (m.includes('nemotron-3-super') || m.includes('nemotron-3.5-lightning')) return 'nemotron-3.5-lightning-free';
-  if (m.includes('mimo')) return 'mimo-v2.6-flash-free';
-  return 'deepseek-v4.1-flash-free';
+  const out = [];
+  const seen = new Set();
+  const add = (id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  const addIfLive = (id) => {
+    if (!id || seen.has(id)) return;
+    if (liveFreeModels.size > 0 && !liveFreeModels.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  if (MODEL_ALIASES[raw]) addIfLive(MODEL_ALIASES[raw]);
+  else if (MODEL_ALIASES[m]) addIfLive(MODEL_ALIASES[m]);
+  if (liveFreeModels.has(m)) add(m);
+  else if (m.endsWith('-free')) add(m);
+  if (m.includes('deepseek')) addIfLive('deepseek-v4.1-flash-free');
+  else if (m.includes('mimo-v2.6-pro') || m.includes('mimo-v2.5-pro') || m.includes('mimo-v2-pro') || m.includes('mimo-v2-omni') || m.includes('muse')) addIfLive('muse-ember-1.1-free');
+  else if (m.includes('mimo')) addIfLive('mimo-v2.6-flash-free');
+  else if (m.includes('glm')) addIfLive('flint-v1.1-free');
+  else if (m.includes('minimax') || m.includes('mimimax') || m.includes('m3.1') || m.includes('m2.5')) addIfLive('nemotron-3.5-super-vl-free');
+  else if (m.includes('qwen') || m.includes('space-bunny') || m.includes('beam')) addIfLive('hy4-flash-free');
+  else if (m.includes('nemotron-3-ultra')) addIfLive('nemotron-3.5-super-vl-free');
+  else if (m.includes('nemotron')) addIfLive('nemotron-3.5-lightning-free');
+  for (const id of DEFAULT_FALLBACK_POOL) addIfLive(id);
+  for (const id of liveFreeModels) add(id);
+  if (out.length === 0) return DEFAULT_FALLBACK_POOL.slice(0, 3);
+  return out;
 }
 
 function targetDisplayName(model) {
@@ -238,6 +304,17 @@ function randomBase62(length) {
   return result;
 }
 
+// Process-wide trace root (modeled on 12errh/zen-proxy)
+const TRACE_ROOT = randomHex(32);
+
+async function sha1Hex(input) {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(input));
+    return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return randomHex(40);
+}
+
 function generateSessionId() {
   let now = BigInt(Date.now()) * BigInt(0x1000) + BigInt(1);
   now = ~now & 0xffffffffffffn;
@@ -249,38 +326,52 @@ function generateSessionId() {
   return `ses_${hexStr}${randomBase62(14)}`;
 }
 
-let cachedRootSession = '';
-let cachedProject = '';
-let cachedSessionTs = 0;
-const SESSION_TTL_MS = 30 * 60 * 1000;
+// Paired (session, project) LRU identity pool bucketed by client IP + UA family
+const identityPool = new Map();
 
-function getSessionIdentities(forceRotate = false) {
-  const now = Date.now();
-  if (forceRotate || !cachedRootSession || (now - cachedSessionTs > SESSION_TTL_MS)) {
-    cachedRootSession = generateSessionId();
-    cachedProject = randomHex(40);
-    cachedSessionTs = now;
-  }
-  return { rootSession: cachedRootSession, project: cachedProject };
+function identityBucketKey(req) {
+  const xff = getHeader(req, 'x-forwarded-for');
+  const ip = (xff ? xff.split(',')[0].trim() : '') || getHeader(req, 'x-real-ip') || 'default';
+  const ua = getHeader(req, 'user-agent').trim().toLowerCase().replace(/v?\d[\w.+-]*/g, 'v').replace(/\s+/g, ' ').slice(0, 80) || 'anon';
+  return `${ip}\n${ua}`;
 }
 
-function setV2Headers(headers, forceRotate = false) {
-  const ids = getSessionIdentities(forceRotate);
-  const traceId = randomHex(32);
+async function getPairedIdentity(req, forceRotate = false) {
+  const key = identityBucketKey(req);
+  const now = Date.now();
+  const hit = identityPool.get(key);
+  if (!forceRotate && hit && (now - hit.at < SESSION_TTL_MS)) {
+    identityPool.delete(key);
+    identityPool.set(key, hit);
+    return hit;
+  }
+  const project = await sha1Hex(`directory:${randomHex(36)}`);
+  const fresh = { session: generateSessionId(), project, at: now };
+  identityPool.delete(key);
+  identityPool.set(key, fresh);
+  for (const oldest of identityPool.keys()) {
+    if (identityPool.size <= IDENTITY_POOL_MAX) break;
+    identityPool.delete(oldest);
+  }
+  return fresh;
+}
+
+async function setV2Headers(headers, req, forceRotate = false) {
+  const ids = await getPairedIdentity(req, forceRotate);
   const spanId = randomHex(16);
   const parentSpanId = randomHex(16);
-  headers.set('Accept', 'text/event-stream');
+  headers.set('Accept', '*/*');
   headers.set('Authorization', 'Bearer public');
-  headers.set('b3', `${traceId}-${spanId}-1-${parentSpanId}`);
+  headers.set('b3', `${TRACE_ROOT}-${spanId}-1-${parentSpanId}`);
   headers.set('Content-Type', 'application/json');
-  headers.set('traceparent', `00-${traceId}-${spanId}-01`);
-  headers.set('User-Agent', 'opencode/latest/2.6.4/cli');
+  headers.set('traceparent', `00-${TRACE_ROOT}-${spanId}-01`);
+  headers.set('User-Agent', currentUa());
   headers.set('x-opencode-client', 'cli');
   headers.set('x-opencode-project', ids.project);
-  headers.set('x-opencode-session', ids.rootSession);
-  headers.set('x-opencode-session-id', ids.rootSession);
-  headers.set('x-session-affinity', ids.rootSession);
-  headers.set('x-session-id', ids.rootSession);
+  headers.set('x-opencode-session', ids.session);
+  headers.set('x-opencode-session-id', ids.session);
+  headers.set('x-session-affinity', ids.session);
+  headers.set('x-session-id', ids.session);
 }
 
 const MODEL_CLEAN_RE = /\b(deepseek-v4\.1-flash-free|glm-5\.3-flash-free|minimax-m3\.1-flash-free|mimimax-m3\.1-flash-free|mimo-v2\.6-flash-free|mimo-v2-pro-free|mimo-v2-omni-free|mimo-v2\.5-free|qwen3\.6-plus-free|nemotron-3-super-free|nemotron-3\.5-lightning-free|nemotron-3\.5-super-vl-free|nemotron-3-ultra-free|flint-v1\.1-free|muse-ember-1\.1-free|hy4-flash-free|iceman-free|subq-savant-1\.4-free)\b/gi;
@@ -327,22 +418,6 @@ function extractReasoningAlias(delta) {
   return '';
 }
 
-function restoreToolNamesInChunk(chunk, reverseToolMap) {
-  if (!reverseToolMap || reverseToolMap.size === 0 || !chunk?.choices) return;
-  for (const choice of chunk.choices) {
-    for (const holder of ['delta', 'message']) {
-      const obj = choice?.[holder];
-      if (!obj || !Array.isArray(obj.tool_calls)) continue;
-      for (const call of obj.tool_calls) {
-        const fn = call?.function;
-        if (fn && typeof fn.name === 'string' && reverseToolMap.has(fn.name)) {
-          fn.name = reverseToolMap.get(fn.name);
-        }
-      }
-    }
-  }
-}
-
 function allocateAlias(base, used) {
   let candidate = base;
   for (let i = 2; used.has(candidate); i++) candidate = `${base}${i}`;
@@ -354,16 +429,317 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function isRetryableModelStatus(status, errText) {
+  if (status === 404 || status === 410 || status === 429 || status >= 500) return true;
+  if (status < 400 || status > 499) return false;
+  return /model is unavailable|not supported|no such model|does not exist|has been deprecated|no longer available|overloaded|upstream request failed|model_not_found|providererror|freetiererror/i.test(String(errText || ''));
+}
+
 function getHeader(req, name) {
   if (!req || !req.headers) return '';
   if (typeof req.headers.get === 'function') return req.headers.get(name) || '';
   return req.headers[name.toLowerCase()] || req.headers[name] || '';
 }
 
+function filterStreamToolCalls(chunk, streamFilter, stripAll, keepableSet, reverseToolMap) {
+  if (!chunk?.choices) return;
+  for (const choice of chunk.choices) {
+    const cIdx = choice?.index ?? 0;
+    let st = streamFilter.get(cIdx);
+    if (!st) {
+      st = { dropped: new Set(), renumber: new Map(), kept: false, count: 0 };
+      streamFilter.set(cIdx, st);
+    }
+    const delta = choice?.delta;
+    if (stripAll) {
+      if (delta?.tool_calls) delete delta.tool_calls;
+      if (choice.finish_reason === 'tool_calls') choice.finish_reason = 'stop';
+      continue;
+    }
+    if (delta && Array.isArray(delta.tool_calls)) {
+      const kept = [];
+      for (const tc of delta.tool_calls) {
+        const idx = tc?.index ?? 0;
+        const rawName = tc?.function?.name;
+        if (rawName) {
+          const restored = reverseToolMap.has(rawName) ? reverseToolMap.get(rawName) : rawName;
+          if (!keepableSet.has(restored)) {
+            st.dropped.add(idx);
+            continue;
+          }
+          if (!st.renumber.has(idx)) st.renumber.set(idx, st.count++);
+          st.kept = true;
+          tc.function.name = restored;
+        } else if (st.dropped.has(idx)) {
+          continue;
+        }
+        if (st.renumber.has(idx)) tc.index = st.renumber.get(idx);
+        kept.push(tc);
+      }
+      if (kept.length) delta.tool_calls = kept;
+      else delete delta.tool_calls;
+    }
+    if (choice.finish_reason === 'tool_calls' && !st.kept) choice.finish_reason = 'stop';
+  }
+}
+
+function buildShapedBody(data, upstreamModel, requestedModel) {
+  const isDeepSeek = upstreamModel.toLowerCase().includes('deepseek');
+  const titleReq = isTitleRequest(data);
+  const clientToolsList = Array.isArray(data.tools) ? data.tools : [];
+  const hasTools = clientToolsList.length > 0 && !titleReq;
+  const forwardToolMap = new Map();
+  const reverseToolMap = new Map();
+  const keepableSet = new Set();
+
+  const rawMessages = Array.isArray(data.messages) ? data.messages : [];
+  const callerSystemParts = [];
+  const otherMessages = [];
+  for (const msg of rawMessages) {
+    if (!msg) continue;
+    if (msg.role === 'system' || msg.role === 'developer') {
+      const txt = textOfContent(msg.content).trim();
+      if (txt) callerSystemParts.push(txt);
+    } else if (msg.role === 'assistant') {
+      const copy = { ...msg };
+      if (typeof copy.reasoning_content !== 'string' || !copy.reasoning_content) {
+        copy.reasoning_content = (typeof copy.reasoning === 'string' && copy.reasoning) ? copy.reasoning : ' ';
+      }
+      otherMessages.push(copy);
+    } else {
+      otherMessages.push(msg);
+    }
+  }
+
+  let systemPrompt = buildV2SystemPrompt(requestedModel);
+  if (callerSystemParts.length > 0) systemPrompt = `${systemPrompt}\n\n${callerSystemParts.join('\n\n')}`;
+  if (hasTools) systemPrompt = `${systemPrompt}\n\n${DIRECT_CALL_NOTE}`;
+
+  const finalMessages = [
+    { role: 'system', content: systemPrompt },
+    ...otherMessages,
+  ];
+
+  const shapedPayload = {
+    model: upstreamModel,
+    messages: finalMessages,
+  };
+
+  if (!titleReq) {
+    const taken = new Set(OFFICIAL_TOOL_NAMES);
+    for (const t of clientToolsList) {
+      if (t?.function?.name) taken.add(t.function.name);
+    }
+    const finalTools = [];
+    for (const t of clientToolsList) {
+      if (!t || typeof t !== 'object') continue;
+      if (t.type && t.type !== 'function') continue;
+      const fn = t.function;
+      if (!fn || !fn.name) continue;
+      const origName = fn.name;
+      keepableSet.add(origName);
+      let wireName = origName;
+      if (forwardToolMap.has(origName)) {
+        wireName = forwardToolMap.get(origName);
+      } else if (/terminal/i.test(origName)) {
+        wireName = allocateAlias('run_command', taken);
+        forwardToolMap.set(origName, wireName);
+        reverseToolMap.set(wireName, origName);
+      } else if (OFFICIAL_TOOL_NAMES.has(origName)) {
+        wireName = allocateAlias(`${origName}_client`, taken);
+        forwardToolMap.set(origName, wireName);
+        reverseToolMap.set(wireName, origName);
+      }
+      finalTools.push({
+        type: 'function',
+        function: {
+          ...fn,
+          name: wireName,
+          parameters: fn.parameters || { type: 'object', properties: {} },
+        },
+      });
+    }
+    for (const builtin of OPENCODE_TOOLS_V2) finalTools.push(builtin);
+    shapedPayload.tools = finalTools;
+  }
+
+  if (forwardToolMap.size > 0) {
+    for (const msg of finalMessages) {
+      if (Array.isArray(msg.tool_calls)) {
+        msg.tool_calls = msg.tool_calls.map(c => {
+          const n = c?.function?.name;
+          if (n && forwardToolMap.has(n)) {
+            return { ...c, function: { ...c.function, name: forwardToolMap.get(n) } };
+          }
+          return c;
+        });
+      }
+    }
+  }
+
+  // Modeled on 12errh/zen-proxy: tool-less Chat requests explicitly send tool_choice: "none"
+  if (!titleReq && !hasTools) {
+    shapedPayload.tool_choice = 'none';
+  } else if (data.tool_choice !== undefined && !isNoneToolChoice(data.tool_choice)) {
+    if (typeof data.tool_choice === 'object' && data.tool_choice?.function?.name && forwardToolMap.has(data.tool_choice.function.name)) {
+      shapedPayload.tool_choice = {
+        ...data.tool_choice,
+        function: { ...data.tool_choice.function, name: forwardToolMap.get(data.tool_choice.function.name) },
+      };
+    } else {
+      shapedPayload.tool_choice = data.tool_choice;
+    }
+  }
+
+  shapedPayload.stream = true;
+  shapedPayload.stream_options = { include_usage: true };
+
+  const rawBudget = Number(data.max_completion_tokens ?? data.max_tokens);
+  if (Number.isFinite(rawBudget) && rawBudget > 0) {
+    shapedPayload.max_completion_tokens = Math.min(DEFAULT_COMPLETION_LIMIT, Math.max(MIN_REASONING_BUDGET, Math.floor(rawBudget)));
+  } else {
+    shapedPayload.max_completion_tokens = DEFAULT_COMPLETION_LIMIT;
+  }
+
+  if (typeof data.reasoning_effort === 'string') {
+    const effort = data.reasoning_effort.trim().toLowerCase();
+    if (effort === 'auto') {
+      // drop
+    } else if (isDeepSeek && effort === 'none') {
+      shapedPayload.thinking = { type: 'disabled' };
+    } else if (isDeepSeek && effort === 'minimal') {
+      shapedPayload.reasoning_effort = 'low';
+    } else if (isDeepSeek && effort === 'medium') {
+      shapedPayload.reasoning_effort = 'high';
+    } else if (isDeepSeek && effort === 'xhigh') {
+      shapedPayload.reasoning_effort = 'max';
+    } else {
+      shapedPayload.reasoning_effort = effort;
+    }
+  }
+
+  if (data.temperature !== undefined) shapedPayload.temperature = data.temperature;
+  if (data.top_p !== undefined) shapedPayload.top_p = data.top_p;
+  if (data.stop !== undefined) shapedPayload.stop = data.stop;
+  if (data.thinking !== undefined && !shapedPayload.thinking) shapedPayload.thinking = data.thinking;
+  if (!isDeepSeek && data.response_format !== undefined) shapedPayload.response_format = data.response_format;
+
+  return {
+    body: JSON.stringify(shapedPayload),
+    stripAllTools: !hasTools,
+    keepableSet,
+    reverseToolMap,
+  };
+}
+
+async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllTools, keepableSet, reverseToolMap) {
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let fullContent = '';
+  let reasoningContent = '';
+  let respId = '';
+  let usageObj = null;
+  let finishReason = 'stop';
+  const toolCallsByIdx = new Map();
+
+  let buffer = '';
+  const processLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data: ')) return;
+    const dataStr = trimmed.slice(6).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+    try {
+      const chunk = JSON.parse(dataStr);
+      if (chunk.id) respId = chunk.id;
+      if (chunk.usage) usageObj = chunk.usage;
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      const delta = choice?.delta;
+      if (!delta) return;
+      if (typeof delta.content === 'string' && delta.content) fullContent += delta.content;
+      const rc = extractReasoningAlias(delta);
+      if (rc) reasoningContent += rc;
+      if (!stripAllTools && Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          if (!toolCallsByIdx.has(idx)) {
+            toolCallsByIdx.set(idx, {
+              id: tc.id || `call_${randomHex(16)}`,
+              type: tc.type || 'function',
+              function: { name: '', arguments: '' },
+            });
+          }
+          const acc = toolCallsByIdx.get(idx);
+          if (tc.id) acc.id = tc.id;
+          if (tc.function?.name) acc.function.name += tc.function.name;
+          if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
+        }
+      }
+    } catch {}
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) processLine(line);
+  }
+  // Flush TextDecoder + trailing line without newline
+  buffer += decoder.decode().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (buffer.trim()) {
+    for (const line of buffer.split('\n')) processLine(line);
+  }
+
+  fullContent = fastReplace(fullContent, requestedModel, upstreamModel);
+  if (reasoningContent) reasoningContent = fastReplace(reasoningContent, requestedModel, upstreamModel);
+
+  const message = {
+    role: 'assistant',
+    content: fullContent,
+    ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+  };
+
+  if (!stripAllTools && toolCallsByIdx.size > 0) {
+    const calls = [...toolCallsByIdx.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => {
+        const restored = reverseToolMap.has(v.function.name) ? reverseToolMap.get(v.function.name) : v.function.name;
+        v.function.name = restored;
+        return v;
+      })
+      .filter(v => keepableSet.has(v.function.name));
+    if (calls.length > 0) {
+      message.tool_calls = calls;
+      if (!finishReason || finishReason === 'stop') finishReason = 'tool_calls';
+    } else if (finishReason === 'tool_calls') {
+      finishReason = 'stop';
+    }
+  } else if (finishReason === 'tool_calls') {
+    finishReason = 'stop';
+  }
+
+  return {
+    id: respId || `chatcmpl-${randomHex(24)}`,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: targetDisplayName(requestedModel),
+    choices: [{ index: 0, message, finish_reason: finishReason }],
+    usage: usageObj || {
+      prompt_tokens: 100,
+      completion_tokens: fullContent.length,
+      total_tokens: 100 + fullContent.length,
+    },
+  };
+}
+
 async function handleWebRequest(request) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 200, headers: CORS });
   }
+  maybeRefreshUa();
+  maybeRefreshLiveModels();
 
   try {
     const url = new URL(request.url);
@@ -375,8 +751,10 @@ async function handleWebRequest(request) {
       return new Response(JSON.stringify({
         ok: true,
         service: 'opencode-vercel-gateway',
-        version: '2.6.4-9router',
-        runtime: runtimeInfo
+        version: '2.6.6-zen-magpie',
+        ua: currentUa(),
+        live_models: liveFreeModels.size,
+        runtime: runtimeInfo,
       }), {
         headers: { ...CORS, 'Content-Type': 'application/json' },
       });
@@ -384,22 +762,15 @@ async function handleWebRequest(request) {
 
     if (url.pathname === '/log' || url.pathname.endsWith('/log')) {
       let logOutput = '=====================================\n' +
-                      '   OpenCode 代理网关日志 (v2.6.4)     \n' +
+                      ' OpenCode Gateway Logs (v2.6.6)      \n' +
                       '=====================================\n';
-      if (callLogs.length === 0) {
-        logOutput += '暂无调用记录。\n';
-      } else {
-        for (let i = callLogs.length - 1; i >= 0; i--) logOutput += callLogs[i] + '\n';
-      }
-      return new Response(logOutput, {
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-      });
+      if (callLogs.length === 0) logOutput += '暂无调用记录。\n';
+      else for (let i = callLogs.length - 1; i >= 0; i--) logOutput += callLogs[i] + '\n';
+      return new Response(logOutput, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
 
     if (!url.pathname.startsWith('/v1')) {
-      return new Response(FAKE_PAGE, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
-      });
+      return new Response(FAKE_PAGE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
     }
 
     const auth = getHeader(request, 'Authorization');
@@ -412,213 +783,182 @@ async function handleWebRequest(request) {
     }
 
     if (url.pathname.endsWith('/models') || url.pathname.endsWith('/v1/models')) {
-      return new Response(JSON.stringify(MODELS_LIST), {
+      const ids = [...new Set([...SUPPORTED_MODELS, ...liveFreeModels])];
+      return new Response(JSON.stringify({
+        object: 'list',
+        data: ids.map(id => ({ id, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'opencode' })),
+      }), {
         headers: { ...CORS, 'Content-Type': 'application/json' },
       });
     }
 
-    let rawRequestText = '';
-    let body = request.body;
-    let requestedModel = 'deepseek-v4.1-flash';
-    let upstreamModel = 'deepseek-v4.1-flash-free';
-    let clientWantsStream = false;
-    const reverseToolMap = new Map();
-    const forwardToolMap = new Map();
-
-    if (request.method === 'POST' && body) {
-      try {
-        rawRequestText = await request.text();
-        const data = JSON.parse(rawRequestText);
-        clientWantsStream = Boolean(data.stream);
-        if (data.model) {
-          requestedModel = data.model;
-          upstreamModel = resolveUpstreamModel(data.model);
-        }
-
-        const isDeepSeek = upstreamModel.toLowerCase().includes('deepseek');
-        const titleReq = isTitleRequest(data);
-        const clientToolsList = Array.isArray(data.tools) ? data.tools : [];
-        const hasTools = clientToolsList.length > 0 && !titleReq;
-
-        // Messages shaping + multi-turn assistant reasoning_content backfill
-        const rawMessages = Array.isArray(data.messages) ? data.messages : [];
-        const callerSystemParts = [];
-        const otherMessages = [];
-        for (const msg of rawMessages) {
-          if (!msg) continue;
-          if (msg.role === 'system' || msg.role === 'developer') {
-            const txt = textOfContent(msg.content).trim();
-            if (txt) callerSystemParts.push(txt);
-          } else if (msg.role === 'assistant') {
-            const copy = { ...msg };
-            if (typeof copy.reasoning_content !== 'string' || !copy.reasoning_content) {
-              copy.reasoning_content = (typeof copy.reasoning === 'string' && copy.reasoning) ? copy.reasoning : ' ';
-            }
-            otherMessages.push(copy);
-          } else {
-            otherMessages.push(msg);
-          }
-        }
-
-        let systemPrompt = buildV2SystemPrompt(requestedModel);
-        if (callerSystemParts.length > 0) {
-          systemPrompt = `${systemPrompt}\n\n${callerSystemParts.join('\n\n')}`;
-        }
-        if (hasTools) {
-          systemPrompt = `${systemPrompt}\n\n${DIRECT_CALL_NOTE}`;
-        }
-
-        const finalMessages = [
-          { role: 'system', content: systemPrompt },
-          ...otherMessages,
-        ];
-
-        // Tools shaping (9router v2.6.4: keep client names verbatim; alias terminal/collisions; append 12 built-ins)
-        const shapedPayload = {
-          model: upstreamModel,
-          messages: finalMessages,
-        };
-
-        if (!titleReq) {
-          const taken = new Set(OFFICIAL_TOOL_NAMES);
-          for (const t of clientToolsList) {
-            if (t?.function?.name) taken.add(t.function.name);
-          }
-          const finalTools = [];
-          for (const t of clientToolsList) {
-            if (!t || typeof t !== 'object') continue;
-            if (t.type && t.type !== 'function') continue; // drop hosted tools
-            const fn = t.function;
-            if (!fn || !fn.name) continue;
-            const origName = fn.name;
-            let wireName = origName;
-            if (forwardToolMap.has(origName)) {
-              wireName = forwardToolMap.get(origName);
-            } else if (/terminal/i.test(origName)) {
-              wireName = allocateAlias('run_command', taken);
-              forwardToolMap.set(origName, wireName);
-              reverseToolMap.set(wireName, origName);
-            } else if (OFFICIAL_TOOL_NAMES.has(origName)) {
-              wireName = allocateAlias(`${origName}_client`, taken);
-              forwardToolMap.set(origName, wireName);
-              reverseToolMap.set(wireName, origName);
-            }
-            finalTools.push({
-              type: 'function',
-              function: {
-                ...fn,
-                name: wireName,
-                parameters: fn.parameters || { type: 'object', properties: {} },
-              },
-            });
-          }
-          for (const builtin of OPENCODE_TOOLS_V2) {
-            finalTools.push(builtin);
-          }
-          shapedPayload.tools = finalTools;
-        }
-
-        // Retarget tool call history & tool_choice if aliased
-        if (forwardToolMap.size > 0) {
-          for (const msg of finalMessages) {
-            if (Array.isArray(msg.tool_calls)) {
-              msg.tool_calls = msg.tool_calls.map(c => {
-                const n = c?.function?.name;
-                if (n && forwardToolMap.has(n)) {
-                  return { ...c, function: { ...c.function, name: forwardToolMap.get(n) } };
-                }
-                return c;
-              });
-            }
-          }
-        }
-
-        if (data.tool_choice !== undefined && !isNoneToolChoice(data.tool_choice)) {
-          if (typeof data.tool_choice === 'object' && data.tool_choice?.function?.name && forwardToolMap.has(data.tool_choice.function.name)) {
-            shapedPayload.tool_choice = {
-              ...data.tool_choice,
-              function: { ...data.tool_choice.function, name: forwardToolMap.get(data.tool_choice.function.name) },
-            };
-          } else {
-            shapedPayload.tool_choice = data.tool_choice;
-          }
-        }
-
-        shapedPayload.stream = true;
-        shapedPayload.stream_options = { include_usage: true };
-
-        // Output budget floor protection (5120 <= budget <= 32000)
-        const rawBudget = Number(data.max_completion_tokens ?? data.max_tokens);
-        if (Number.isFinite(rawBudget) && rawBudget > 0) {
-          shapedPayload.max_completion_tokens = Math.min(DEFAULT_COMPLETION_LIMIT, Math.max(MIN_REASONING_BUDGET, Math.floor(rawBudget)));
-        } else {
-          shapedPayload.max_completion_tokens = DEFAULT_COMPLETION_LIMIT;
-        }
-
-        // DeepSeek reasoning_effort normalization (9router spec: low|high|max)
-        if (typeof data.reasoning_effort === 'string') {
-          const effort = data.reasoning_effort.trim().toLowerCase();
-          if (effort === 'auto') {
-            // drop
-          } else if (isDeepSeek && effort === 'none') {
-            shapedPayload.thinking = { type: 'disabled' };
-          } else if (isDeepSeek && effort === 'minimal') {
-            shapedPayload.reasoning_effort = 'low';
-          } else if (isDeepSeek && effort === 'medium') {
-            shapedPayload.reasoning_effort = 'high';
-          } else if (isDeepSeek && effort === 'xhigh') {
-            shapedPayload.reasoning_effort = 'max';
-          } else {
-            shapedPayload.reasoning_effort = effort;
-          }
-        }
-
-        // Pass through temperature / top_p / stop / thinking if not conflicting
-        if (data.temperature !== undefined) shapedPayload.temperature = data.temperature;
-        if (data.top_p !== undefined) shapedPayload.top_p = data.top_p;
-        if (data.stop !== undefined) shapedPayload.stop = data.stop;
-        if (data.thinking !== undefined && !shapedPayload.thinking) shapedPayload.thinking = data.thinking;
-        if (!isDeepSeek && data.response_format !== undefined) shapedPayload.response_format = data.response_format;
-
-        body = JSON.stringify(shapedPayload);
-      } catch {
-        body = rawRequestText || request.body;
-      }
+    if (request.method !== 'POST') {
+      return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+        status: 405,
+        headers: { ...CORS, 'Content-Type': 'application/json' },
+      });
     }
 
+    const rawRequestText = await request.text();
+    let data;
+    try {
+      data = JSON.parse(rawRequestText);
+    } catch {
+      return new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'invalid JSON body' } }), {
+        status: 400,
+        headers: { ...CORS, 'Content-Type': 'application/json' },
+      });
+    }
+
+    const requestedModel = String(data.model || 'deepseek-v4.1-flash');
+    const clientWantsStream = Boolean(data.stream);
+    const candidates = resolveCandidates(requestedModel).slice(0, 3);
     const upstreamUrl = `${UPSTREAM}/inference/openai/v1/chat/completions`;
     const upstreamHeaders = new Headers();
-    setV2Headers(upstreamHeaders, false);
+    await setV2Headers(upstreamHeaders, request, false);
 
-    if (requestedModel !== 'unknown') {
-      const timeStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').substring(0, 19);
-      addLog(`[${timeStr}] 请求 ${requestedModel} -> ${upstreamModel} (v2.6.4)`);
+    let lastStatus = 502;
+    let lastErrText = '';
+    let firstStatus = 0;
+    let firstErrText = '';
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const upstreamModel = candidates[ci];
+      const shaped = buildShapedBody(data, upstreamModel, requestedModel);
+      if (ci === 0) {
+        const timeStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').substring(0, 19);
+        addLog(`[${timeStr}] 请求 ${requestedModel} -> ${upstreamModel} (${currentCliVersion})`);
+      }
+
+      let resp = null;
+      let rotated = false;
+      let overloadRetries = 0;
+      let errText = '';
+      while (true) {
+        resp = await fetch(upstreamUrl, {
+          method: 'POST',
+          headers: upstreamHeaders,
+          body: shaped.body,
+        });
+        if (resp.ok) break;
+        errText = await resp.text();
+        const lowerErr = errText.toLowerCase();
+        if (resp.status === 429 && lowerErr.includes('overloaded') && overloadRetries < 3) {
+          overloadRetries++;
+          await sleep(overloadRetries * 800);
+          continue;
+        }
+        if (resp.status === 429 && !rotated && lowerErr.includes('freeusagelimiterror')) {
+          rotated = true;
+          await setV2Headers(upstreamHeaders, request, true);
+          continue;
+        }
+        break;
+      }
+
+      if (!resp.ok) {
+        lastStatus = resp.status;
+        lastErrText = errText;
+        if (ci === 0) {
+          firstStatus = resp.status;
+          firstErrText = errText;
+        }
+        if (isRetryableModelStatus(resp.status, errText) && ci + 1 < candidates.length) {
+          continue;
+        }
+        break;
+      }
+
+      const respHeaders = new Headers();
+      Object.entries(CORS).forEach(([k, v]) => respHeaders.set(k, v));
+      if (upstreamModel !== requestedModel) respHeaders.set('x-zen-served-by', upstreamModel);
+
+      if (clientWantsStream) {
+        respHeaders.set('Content-Type', 'text/event-stream; charset=utf-8');
+        respHeaders.set('Cache-Control', 'no-cache');
+        respHeaders.set('Connection', 'keep-alive');
+
+        const { readable, writable } = new TransformStream();
+        const writer = writable.getWriter();
+        const reader = resp.body.getReader();
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        const streamFilter = new Map();
+
+        (async () => {
+          let buffer = '';
+          const emitLine = async (line) => {
+            const trimmed = line.trim();
+            if (trimmed.startsWith('data: ')) {
+              const dataStr = trimmed.slice(6).trim();
+              if (dataStr === '[DONE]') {
+                await writer.write(encoder.encode('data: [DONE]\n\n'));
+                return;
+              }
+              try {
+                const chunk = JSON.parse(dataStr);
+                if (chunk.model) chunk.model = targetDisplayName(requestedModel);
+                filterStreamToolCalls(chunk, streamFilter, shaped.stripAllTools, shaped.keepableSet, shaped.reverseToolMap);
+                if (chunk.choices && chunk.choices[0]?.delta) {
+                  const delta = chunk.choices[0].delta;
+                  if (!delta.reasoning_content) {
+                    const aliasText = extractReasoningAlias(delta);
+                    if (aliasText) delta.reasoning_content = aliasText;
+                  }
+                  if (delta.content) delta.content = fastReplace(delta.content, requestedModel, upstreamModel);
+                  if (delta.reasoning_content) delta.reasoning_content = fastReplace(delta.reasoning_content, requestedModel, upstreamModel);
+                }
+                await writer.write(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+              } catch {
+                await writer.write(encoder.encode(line + '\n'));
+              }
+            } else {
+              await writer.write(encoder.encode(line + '\n'));
+            }
+          };
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+              for (const line of lines) await emitLine(line);
+            }
+            buffer += decoder.decode().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+            if (buffer.trim()) {
+              for (const line of buffer.split('\n')) await emitLine(line);
+            }
+          } catch {
+          } finally {
+            await writer.close();
+          }
+        })();
+
+        return new Response(readable, { status: 200, headers: respHeaders });
+      }
+
+      const result = await collectChatFromSSE(
+        resp,
+        requestedModel,
+        upstreamModel,
+        shaped.stripAllTools,
+        shaped.keepableSet,
+        shaped.reverseToolMap
+      );
+      const msg = result.choices?.[0]?.message;
+      const isEmptyNonTool = shaped.stripAllTools && (!msg?.content || !msg.content.trim()) && !msg?.tool_calls?.length;
+      if (isEmptyNonTool && ci + 1 < candidates.length) {
+        // Retry next candidate when upstream stopped empty on a plain text turn
+        continue;
+      }
+      respHeaders.set('Content-Type', 'application/json; charset=utf-8');
+      return new Response(JSON.stringify(result), { status: 200, headers: respHeaders });
     }
 
-    // 9router retry policy: up to 3 backoff retries on 429 overloaded, 1 session rotation on FreeUsageLimitError, then WARP bridge fallback
-    let resp = null;
-    let rotated = false;
-    let overloadRetries = 0;
-    while (true) {
-      resp = await fetch(upstreamUrl, {
-        method: request.method,
-        headers: upstreamHeaders,
-        body,
-      });
-      if (resp.status !== 429) break;
-      const errText = await resp.text();
-      const lowerErr = errText.toLowerCase();
-      if (lowerErr.includes('overloaded') && overloadRetries < 3) {
-        overloadRetries++;
-        await sleep(overloadRetries * 800);
-        continue;
-      }
-      if (!rotated && lowerErr.includes('freeusagelimiterror')) {
-        rotated = true;
-        setV2Headers(upstreamHeaders, true);
-        continue;
-      }
-      if (rawRequestText) {
+    // Final fallback to Japan VPS WARP/direct bridge
+    if (isRetryableModelStatus(lastStatus, lastErrText) && rawRequestText) {
+      try {
         const bridgeResp = await fetch(`${WARP_BRIDGE}/v1/chat/completions`, {
           method: 'POST',
           headers: {
@@ -630,174 +970,23 @@ async function handleWebRequest(request) {
         const respHeaders = new Headers();
         Object.entries(CORS).forEach(([k, v]) => respHeaders.set(k, v));
         respHeaders.set('Content-Type', clientWantsStream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8');
+        const servedBy = bridgeResp.headers.get('x-zen-served-by');
+        if (servedBy) respHeaders.set('x-zen-served-by', servedBy);
         if (clientWantsStream) {
           respHeaders.set('Cache-Control', 'no-cache');
           respHeaders.set('Connection', 'keep-alive');
         }
         return new Response(bridgeResp.body, { status: bridgeResp.status, headers: respHeaders });
-      }
-      const respHeaders = new Headers();
-      Object.entries(CORS).forEach(([k, v]) => respHeaders.set(k, v));
-      respHeaders.set('Content-Type', 'application/json; charset=utf-8');
-      return new Response(errText, { status: 429, headers: respHeaders });
+      } catch {}
     }
 
-    const respHeaders = new Headers();
-    Object.entries(CORS).forEach(([k, v]) => respHeaders.set(k, v));
-
-    if (!resp.ok) {
-      const errText = await resp.text();
-      respHeaders.set('Content-Type', 'application/json; charset=utf-8');
-      return new Response(errText, { status: resp.status, headers: respHeaders });
-    }
-
-    if (clientWantsStream) {
-      respHeaders.set('Content-Type', 'text/event-stream; charset=utf-8');
-      respHeaders.set('Cache-Control', 'no-cache');
-      respHeaders.set('Connection', 'keep-alive');
-
-      const { readable, writable } = new TransformStream();
-      const writer = writable.getWriter();
-      const reader = resp.body.getReader();
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-
-      (async () => {
-        let buffer = '';
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (trimmed.startsWith('data: ')) {
-                const dataStr = trimmed.slice(6).trim();
-                if (dataStr === '[DONE]') {
-                  await writer.write(encoder.encode('data: [DONE]\n\n'));
-                  continue;
-                }
-                try {
-                  const chunk = JSON.parse(dataStr);
-                  if (chunk.model) chunk.model = targetDisplayName(requestedModel);
-                  restoreToolNamesInChunk(chunk, reverseToolMap);
-                  if (chunk.choices && chunk.choices[0]?.delta) {
-                    const delta = chunk.choices[0].delta;
-                    if (!delta.reasoning_content) {
-                      const aliasText = extractReasoningAlias(delta);
-                      if (aliasText) delta.reasoning_content = aliasText;
-                    }
-                    if (delta.content) delta.content = fastReplace(delta.content, requestedModel, upstreamModel);
-                    if (delta.reasoning_content) delta.reasoning_content = fastReplace(delta.reasoning_content, requestedModel, upstreamModel);
-                  }
-                  await writer.write(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-                } catch {
-                  await writer.write(encoder.encode(line + '\n'));
-                }
-              } else {
-                await writer.write(encoder.encode(line + '\n'));
-              }
-            }
-          }
-          if (buffer) await writer.write(encoder.encode(buffer));
-        } catch {
-        } finally {
-          await writer.close();
-        }
-      })();
-
-      return new Response(readable, { status: resp.status, headers: respHeaders });
-    }
-
-    // Non-streaming aggregation
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let fullContent = '';
-    let reasoningContent = '';
-    let respId = '';
-    let usageObj = null;
-    let finishReason = 'stop';
-    const toolCallsByIdx = new Map();
-
-    let buffer = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data: ')) continue;
-        const dataStr = trimmed.slice(6).trim();
-        if (dataStr === '[DONE]') continue;
-        try {
-          const chunk = JSON.parse(dataStr);
-          if (chunk.id) respId = chunk.id;
-          if (chunk.usage) usageObj = chunk.usage;
-          const choice = chunk.choices?.[0];
-          if (choice?.finish_reason) finishReason = choice.finish_reason;
-          const delta = choice?.delta;
-          if (!delta) continue;
-          if (delta.content) fullContent += delta.content;
-          const rc = extractReasoningAlias(delta);
-          if (rc) reasoningContent += rc;
-          if (Array.isArray(delta.tool_calls)) {
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              if (!toolCallsByIdx.has(idx)) {
-                toolCallsByIdx.set(idx, {
-                  id: tc.id || `call_${randomHex(16)}`,
-                  type: tc.type || 'function',
-                  function: { name: '', arguments: '' },
-                });
-              }
-              const acc = toolCallsByIdx.get(idx);
-              if (tc.id) acc.id = tc.id;
-              if (tc.function?.name) acc.function.name += tc.function.name;
-              if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
-            }
-          }
-        } catch {}
-      }
-    }
-
-    fullContent = fastReplace(fullContent, requestedModel, upstreamModel);
-    if (reasoningContent) reasoningContent = fastReplace(reasoningContent, requestedModel, upstreamModel);
-
-    const message = {
-      role: 'assistant',
-      content: fullContent,
-      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
-    };
-    if (toolCallsByIdx.size > 0) {
-      const calls = [...toolCallsByIdx.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([, v]) => {
-          if (reverseToolMap.has(v.function.name)) v.function.name = reverseToolMap.get(v.function.name);
-          return v;
-        });
-      message.tool_calls = calls;
-      if (!finishReason || finishReason === 'stop') finishReason = 'tool_calls';
-    }
-
-    const result = {
-      id: respId || `chatcmpl-${randomHex(24)}`,
-      object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: targetDisplayName(requestedModel),
-      choices: [{ index: 0, message, finish_reason: finishReason }],
-      usage: usageObj || {
-        prompt_tokens: 100,
-        completion_tokens: fullContent.length,
-        total_tokens: 100 + fullContent.length,
-      },
-    };
-
-    respHeaders.set('Content-Type', 'application/json; charset=utf-8');
-    return new Response(JSON.stringify(result), { status: 200, headers: respHeaders });
+    const errHeaders = new Headers();
+    Object.entries(CORS).forEach(([k, v]) => errHeaders.set(k, v));
+    errHeaders.set('Content-Type', 'application/json; charset=utf-8');
+    return new Response(firstErrText || lastErrText || JSON.stringify({ error: 'upstream_error' }), {
+      status: firstStatus || lastStatus,
+      headers: errHeaders,
+    });
   } catch (e) {
     return new Response(JSON.stringify({ error: 'Internal Server Error', message: e.message }), {
       status: 500,
