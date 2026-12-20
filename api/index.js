@@ -797,7 +797,7 @@ async function handleWebRequest(request) {
       return new Response(JSON.stringify({
         ok: true,
         service: 'opencode-vercel-gateway',
-        version: '2.6.6-zen-magpie-ds',
+        version: '2.6.6-zen-magpie-ds2',
         ua: currentUa(),
         live_models: liveFreeModels.size,
         runtime: runtimeInfo,
@@ -954,7 +954,7 @@ async function handleWebRequest(request) {
                 model: replaceOpencode(targetDisplayName(requestedModel)),
                 choices: [{ index: 0, delta: tailDelta, finish_reason: null }],
               };
-              await writer.write(encoder.encode(`data: ${JSON.stringify(tailChunk)}\n\n`));
+              await writer.write(encoder.encode(`data: ${replaceOpencode(JSON.stringify(tailChunk))}\n\n`));
             }
           };
           const emitLine = async (line) => {
@@ -1011,7 +1011,7 @@ async function handleWebRequest(request) {
                     }
                   }
                 }
-                await writer.write(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+                await writer.write(encoder.encode(`data: ${replaceOpencode(JSON.stringify(chunk))}\n\n`));
               } catch {
                 await writer.write(encoder.encode(replaceOpencode(line) + '\n'));
               }
@@ -1057,7 +1057,7 @@ async function handleWebRequest(request) {
         continue;
       }
       respHeaders.set('Content-Type', 'application/json; charset=utf-8');
-      return new Response(JSON.stringify(result), { status: 200, headers: respHeaders });
+      return new Response(replaceOpencode(JSON.stringify(result)), { status: 200, headers: respHeaders });
     }
 
     // Final fallback to Japan VPS WARP/direct bridge
