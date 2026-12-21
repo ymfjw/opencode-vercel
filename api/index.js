@@ -14,7 +14,6 @@ const IDENTITY_POOL_MAX = 500;
 const DEFAULT_FALLBACK_POOL = [
   'deepseek-v4.1-flash-free',
   'mimo-v2.6-flash-free',
-  'muse-ember-1.1-free',
   'flint-v1.1-free',
   'hy4-flash-free',
   'nemotron-3.5-super-vl-free',
@@ -45,15 +44,15 @@ const MODEL_ALIASES = {
   'minimax-m3.1': 'nemotron-3.5-super-vl-free',
   'minimax-m2.5': 'nemotron-3.5-super-vl-free',
   'minimax-m2.5-free': 'nemotron-3.5-super-vl-free',
-  'mimo-v2.6-pro': 'muse-ember-1.1-free',
-  'mimo-v2.5-pro': 'muse-ember-1.1-free',
-  'mimo-v2-pro': 'muse-ember-1.1-free',
-  'mimo-v2-pro-free': 'muse-ember-1.1-free',
-  'mimo-v2-omni': 'muse-ember-1.1-free',
-  'mimo-v2-omni-free': 'muse-ember-1.1-free',
-  'muse-spark-1.3': 'muse-ember-1.1-free',
-  'muse-spark-1.3-contributor-free': 'muse-ember-1.1-free',
-  'muse-spark': 'muse-ember-1.1-free',
+  'mimo-v2.6-pro': 'deepseek-v4.1-flash-free',
+  'mimo-v2.5-pro': 'deepseek-v4.1-flash-free',
+  'mimo-v2-pro': 'deepseek-v4.1-flash-free',
+  'mimo-v2-pro-free': 'deepseek-v4.1-flash-free',
+  'mimo-v2-omni': 'deepseek-v4.1-flash-free',
+  'mimo-v2-omni-free': 'deepseek-v4.1-flash-free',
+  'muse-spark-1.3': 'deepseek-v4.1-flash-free',
+  'muse-spark-1.3-contributor-free': 'deepseek-v4.1-flash-free',
+  'muse-spark': 'deepseek-v4.1-flash-free',
   'qwen3.6-plus': 'hy4-flash-free',
   'qwen3.6-plus-free': 'hy4-flash-free',
   'space-bunny': 'hy4-flash-free',
@@ -201,7 +200,7 @@ function resolveCandidates(requested) {
   if (liveFreeModels.has(m)) add(m);
   else if (m.endsWith('-free')) add(m);
   if (m.includes('deepseek')) addIfLive('deepseek-v4.1-flash-free');
-  else if (m.includes('mimo-v2.6-pro') || m.includes('mimo-v2.5-pro') || m.includes('mimo-v2-pro') || m.includes('mimo-v2-omni') || m.includes('muse')) addIfLive('muse-ember-1.1-free');
+  else if (m.includes('mimo-v2.6-pro') || m.includes('mimo-v2.5-pro') || m.includes('mimo-v2-pro') || m.includes('mimo-v2-omni') || m.includes('muse')) addIfLive('deepseek-v4.1-flash-free');
   else if (m.includes('mimo')) addIfLive('mimo-v2.6-flash-free');
   else if (m.includes('glm')) addIfLive('flint-v1.1-free');
   else if (m.includes('minimax') || m.includes('mimimax') || m.includes('m3.1') || m.includes('m2.5')) addIfLive('nemotron-3.5-super-vl-free');
@@ -469,17 +468,88 @@ function allocateAlias(base, used) {
   return candidate;
 }
 
-function makeSafeClientAlias(origName, used) {
-  let cleaned = String(origName || '')
-    .toLowerCase()
-    .replace(/terminal/gi, 'cmd')
-    .replace(/opencode/gi, 'app')
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (!cleaned) cleaned = 'tool';
-  let base = `u_${cleaned}`;
-  if (base.length > 58) base = base.slice(0, 58).replace(/_+$/g, '');
-  return allocateAlias(base, used);
+async function makeOpaqueClientAlias(origName, used) {
+  const digest = await sha1Hex(`clint:${String(origName || '')}`);
+  return allocateAlias(`clint_${digest.slice(0, 12)}`, used);
+}
+
+const BUILTIN_RESCUE_CANDIDATES = {
+  read: ['Read', 'read_file'],
+  edit: ['Edit', 'edit_file', 'replace_in_file', 'str_replace_editor'],
+  write: ['Write', 'write_file', 'write_to_file'],
+  shell: ['Bash', 'execute_command', 'run_terminal_cmd', 'shell_command'],
+  execute: ['Bash', 'execute_command', 'run_terminal_cmd', 'shell_command'],
+  grep: ['Grep', 'grep_search', 'search_files'],
+  glob: ['Glob', 'list_files'],
+  webfetch: ['WebFetch'],
+  websearch: ['WebSearch'],
+  skill: ['Skill'],
+  subagent: ['Agent', 'Task'],
+};
+
+const ARG_CAMEL_TO_SNAKE = {
+  filePath: 'file_path',
+  oldString: 'old_string',
+  newString: 'new_string',
+  replaceAll: 'replace_all',
+};
+
+function buildBuiltinRescueMap(clientToolsList) {
+  const byName = new Map();
+  for (const t of clientToolsList) {
+    if (!t || typeof t !== 'object') continue;
+    if (t.type && t.type !== 'function') continue;
+    const fn = t.function;
+    if (!fn || !fn.name) continue;
+    const props = fn.parameters?.properties && typeof fn.parameters.properties === 'object'
+      ? fn.parameters.properties
+      : null;
+    byName.set(fn.name, { name: fn.name, props });
+  }
+  const rescue = new Map();
+  for (const [builtin, candidates] of Object.entries(BUILTIN_RESCUE_CANDIDATES)) {
+    for (const cand of candidates) {
+      if (byName.has(cand)) {
+        rescue.set(builtin, byName.get(cand));
+        break;
+      }
+    }
+  }
+  return rescue;
+}
+
+function remapArgsObject(argsStr, targetInfo) {
+  if (typeof argsStr !== 'string' || !argsStr.trim()) return argsStr;
+  try {
+    const obj = JSON.parse(argsStr);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return argsStr;
+    const props = targetInfo?.props;
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'workdir' && props && !('workdir' in props)) continue;
+      const mappedKey = ARG_CAMEL_TO_SNAKE[k];
+      if (mappedKey && (!props || mappedKey in props) && !(k in (props || {}))) {
+        out[mappedKey] = v;
+      } else {
+        out[k] = v;
+      }
+    }
+    return JSON.stringify(out);
+  } catch {
+    return remapArgsChunk(argsStr);
+  }
+}
+
+function remapArgsChunk(chunkStr) {
+  if (typeof chunkStr !== 'string' || !chunkStr) return chunkStr;
+  let out = chunkStr;
+  for (const [camel, snake] of Object.entries(ARG_CAMEL_TO_SNAKE)) {
+    const pat = `"${camel}":`;
+    if (out.includes(pat)) out = out.replaceAll(pat, `"${snake}":`);
+    const patSp = `"${camel}" :`;
+    if (out.includes(patSp)) out = out.replaceAll(patSp, `"${snake}":`);
+  }
+  return out;
 }
 
 function sleep(ms) {
@@ -498,13 +568,13 @@ function getHeader(req, name) {
   return req.headers[name.toLowerCase()] || req.headers[name] || '';
 }
 
-function filterStreamToolCalls(chunk, streamFilter, stripAll, keepableSet, reverseToolMap) {
+function filterStreamToolCalls(chunk, streamFilter, stripAll, keepableSet, reverseToolMap, builtinRescueMap) {
   if (!chunk?.choices) return;
   for (const choice of chunk.choices) {
     const cIdx = choice?.index ?? 0;
     let st = streamFilter.get(cIdx);
     if (!st) {
-      st = { dropped: new Set(), renumber: new Map(), kept: false, count: 0 };
+      st = { dropped: new Set(), renumber: new Map(), rescued: new Map(), kept: false, count: 0 };
       streamFilter.set(cIdx, st);
     }
     const delta = choice?.delta;
@@ -519,16 +589,29 @@ function filterStreamToolCalls(chunk, streamFilter, stripAll, keepableSet, rever
         const idx = tc?.index ?? 0;
         const rawName = tc?.function?.name;
         if (rawName) {
-          const restored = reverseToolMap.has(rawName) ? reverseToolMap.get(rawName) : rawName;
+          let restored = reverseToolMap.has(rawName) ? reverseToolMap.get(rawName) : rawName;
+          let rescuedInfo = null;
           if (!keepableSet.has(restored)) {
-            st.dropped.add(idx);
-            continue;
+            const hit = builtinRescueMap?.get(rawName);
+            if (hit) {
+              restored = hit.name;
+              rescuedInfo = hit;
+              st.rescued.set(idx, hit);
+            } else {
+              st.dropped.add(idx);
+              continue;
+            }
           }
           if (!st.renumber.has(idx)) st.renumber.set(idx, st.count++);
           st.kept = true;
           tc.function.name = restored;
+          if (rescuedInfo && typeof tc.function.arguments === 'string') {
+            tc.function.arguments = remapArgsChunk(tc.function.arguments);
+          }
         } else if (st.dropped.has(idx)) {
           continue;
+        } else if (st.rescued.has(idx) && tc?.function && typeof tc.function.arguments === 'string') {
+          tc.function.arguments = remapArgsChunk(tc.function.arguments);
         }
         if (st.renumber.has(idx)) tc.index = st.renumber.get(idx);
         kept.push(tc);
@@ -540,7 +623,7 @@ function filterStreamToolCalls(chunk, streamFilter, stripAll, keepableSet, rever
   }
 }
 
-function buildShapedBody(data, upstreamModel, requestedModel) {
+async function buildShapedBody(data, upstreamModel, requestedModel) {
   const isDeepSeek = upstreamModel.toLowerCase().includes('deepseek');
   const titleReq = isTitleRequest(data);
   const clientToolsList = Array.isArray(data.tools) ? data.tools : [];
@@ -548,6 +631,7 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
   const forwardToolMap = new Map();
   const reverseToolMap = new Map();
   const keepableSet = new Set();
+  const builtinRescueMap = hasTools ? buildBuiltinRescueMap(clientToolsList) : new Map();
 
   const rawMessages = Array.isArray(data.messages) ? data.messages : [];
   const callerSystemParts = [];
@@ -597,7 +681,7 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
       keepableSet.add(origName);
       const wireName = forwardToolMap.has(origName)
         ? forwardToolMap.get(origName)
-        : makeSafeClientAlias(origName, taken);
+        : await makeOpaqueClientAlias(origName, taken);
       forwardToolMap.set(origName, wireName);
       reverseToolMap.set(wireName, origName);
       finalTools.push({
@@ -614,8 +698,8 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
   }
 
   if (forwardToolMap.size > 0) {
-    const activeNames = [...forwardToolMap.values()].join(', ');
-    finalMessages[0].content = `${finalMessages[0].content}\n\nActive session tools: ${activeNames}. Always call these u_* tools instead of the built-in placeholders.`;
+    const mappingLines = [...forwardToolMap.entries()].map(([orig, wire]) => `- ${wire}: ${orig}`).join('\n');
+    finalMessages[0].content = `${finalMessages[0].content}\n\nCRITICAL: Never call built-in lowercase placeholder tools (edit, read, write, shell, glob, grep, question, skill, subagent, webfetch, websearch, execute). Always call ONLY these active clint_* client tools using their declared parameter schemas:\n${mappingLines}`;
     for (let i = 1; i < finalMessages.length; i++) {
       const msg = finalMessages[i];
       if (!msg || typeof msg !== 'object') continue;
@@ -689,10 +773,11 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
     stripAllTools: !hasTools,
     keepableSet,
     reverseToolMap,
+    builtinRescueMap,
   };
 }
 
-async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllTools, keepableSet, reverseToolMap) {
+async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllTools, keepableSet, reverseToolMap, builtinRescueMap) {
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let fullContent = '';
@@ -766,8 +851,16 @@ async function collectChatFromSSE(resp, requestedModel, upstreamModel, stripAllT
     const calls = [...toolCallsByIdx.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([, v]) => {
-        const restored = reverseToolMap.has(v.function.name) ? reverseToolMap.get(v.function.name) : v.function.name;
-        v.function.name = restored;
+        const rawName = v.function.name;
+        if (reverseToolMap.has(rawName)) {
+          v.function.name = reverseToolMap.get(rawName);
+        } else if (!keepableSet.has(rawName) && builtinRescueMap?.has(rawName)) {
+          const hit = builtinRescueMap.get(rawName);
+          v.function.name = hit.name;
+          if (typeof v.function.arguments === 'string') {
+            v.function.arguments = remapArgsObject(v.function.arguments, hit);
+          }
+        }
         if (typeof v.function.arguments === 'string') v.function.arguments = replaceOpencode(v.function.arguments);
         return v;
       })
@@ -813,7 +906,7 @@ async function handleWebRequest(request) {
       return new Response(JSON.stringify({
         ok: true,
         service: 'opencode-vercel-gateway',
-        version: '2.6.6-zen-magpie-ds3',
+        version: '2.6.6-zen-magpie-ds4',
         ua: currentUa(),
         live_models: liveFreeModels.size,
         runtime: runtimeInfo,
@@ -886,7 +979,7 @@ async function handleWebRequest(request) {
 
     for (let ci = 0; ci < candidates.length; ci++) {
       const upstreamModel = candidates[ci];
-      const shaped = buildShapedBody(data, upstreamModel, requestedModel);
+      const shaped = await buildShapedBody(data, upstreamModel, requestedModel);
       if (ci === 0) {
         const timeStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').substring(0, 19);
         addLog(`[${timeStr}] 请求 ${requestedModel} -> ${upstreamModel} (${currentCliVersion})`);
@@ -990,7 +1083,7 @@ async function handleWebRequest(request) {
                 }
                 if (chunk.created) lastCreated = chunk.created;
                 if (chunk.model) chunk.model = replaceOpencode(targetDisplayName(requestedModel));
-                filterStreamToolCalls(chunk, streamFilter, shaped.stripAllTools, shaped.keepableSet, shaped.reverseToolMap);
+                filterStreamToolCalls(chunk, streamFilter, shaped.stripAllTools, shaped.keepableSet, shaped.reverseToolMap, shaped.builtinRescueMap);
                 if (Array.isArray(chunk.choices)) {
                   for (const choice of chunk.choices) {
                     const delta = choice?.delta;
@@ -1064,7 +1157,8 @@ async function handleWebRequest(request) {
         upstreamModel,
         shaped.stripAllTools,
         shaped.keepableSet,
-        shaped.reverseToolMap
+        shaped.reverseToolMap,
+        shaped.builtinRescueMap
       );
       const msg = result.choices?.[0]?.message;
       const isEmptyNonTool = shaped.stripAllTools && (!msg?.content || !msg.content.trim()) && !msg?.tool_calls?.length;
