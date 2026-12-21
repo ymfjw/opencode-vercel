@@ -469,6 +469,19 @@ function allocateAlias(base, used) {
   return candidate;
 }
 
+function makeSafeClientAlias(origName, used) {
+  let cleaned = String(origName || '')
+    .toLowerCase()
+    .replace(/terminal/gi, 'cmd')
+    .replace(/opencode/gi, 'app')
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!cleaned) cleaned = 'tool';
+  let base = `u_${cleaned}`;
+  if (base.length > 58) base = base.slice(0, 58).replace(/_+$/g, '');
+  return allocateAlias(base, used);
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -582,18 +595,11 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
       if (!fn || !fn.name) continue;
       const origName = fn.name;
       keepableSet.add(origName);
-      let wireName = origName;
-      if (forwardToolMap.has(origName)) {
-        wireName = forwardToolMap.get(origName);
-      } else if (/terminal/i.test(origName)) {
-        wireName = allocateAlias('run_command', taken);
-        forwardToolMap.set(origName, wireName);
-        reverseToolMap.set(wireName, origName);
-      } else if (OFFICIAL_TOOL_NAMES.has(origName)) {
-        wireName = allocateAlias(`${origName}_client`, taken);
-        forwardToolMap.set(origName, wireName);
-        reverseToolMap.set(wireName, origName);
-      }
+      const wireName = forwardToolMap.has(origName)
+        ? forwardToolMap.get(origName)
+        : makeSafeClientAlias(origName, taken);
+      forwardToolMap.set(origName, wireName);
+      reverseToolMap.set(wireName, origName);
       finalTools.push({
         type: 'function',
         function: {
@@ -608,9 +614,15 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
   }
 
   if (forwardToolMap.size > 0) {
-    for (const msg of finalMessages) {
+    const activeNames = [...forwardToolMap.values()].join(', ');
+    finalMessages[0].content = `${finalMessages[0].content}\n\nActive session tools: ${activeNames}. Always call these u_* tools instead of the built-in placeholders.`;
+    for (let i = 1; i < finalMessages.length; i++) {
+      const msg = finalMessages[i];
+      if (!msg || typeof msg !== 'object') continue;
+      let copy = null;
       if (Array.isArray(msg.tool_calls)) {
-        msg.tool_calls = msg.tool_calls.map(c => {
+        copy = { ...(copy || msg) };
+        copy.tool_calls = msg.tool_calls.map(c => {
           const n = c?.function?.name;
           if (n && forwardToolMap.has(n)) {
             return { ...c, function: { ...c.function, name: forwardToolMap.get(n) } };
@@ -618,6 +630,10 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
           return c;
         });
       }
+      if (msg.role === 'tool' && typeof msg.name === 'string' && forwardToolMap.has(msg.name)) {
+        copy = { ...(copy || msg), name: forwardToolMap.get(msg.name) };
+      }
+      if (copy) finalMessages[i] = copy;
     }
   }
 
@@ -797,7 +813,7 @@ async function handleWebRequest(request) {
       return new Response(JSON.stringify({
         ok: true,
         service: 'opencode-vercel-gateway',
-        version: '2.6.6-zen-magpie-ds2',
+        version: '2.6.6-zen-magpie-ds3',
         ua: currentUa(),
         live_models: liveFreeModels.size,
         runtime: runtimeInfo,
