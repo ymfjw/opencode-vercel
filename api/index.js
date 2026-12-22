@@ -482,6 +482,39 @@ function makeSafeClientAlias(origName, used) {
   return allocateAlias(base, used);
 }
 
+function stripSchemaDescriptions(node, paramDocs, prefix = '') {
+  if (Array.isArray(node)) {
+    return node.map(item => stripSchemaDescriptions(item, paramDocs, prefix));
+  }
+  if (!node || typeof node !== 'object') return node;
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === 'description' && typeof v === 'string') {
+      const desc = v.replace(/\s+/g, ' ').trim();
+      if (desc && prefix && paramDocs) {
+        const clipped = desc.length > 240 ? desc.slice(0, 240) + '...' : desc;
+        paramDocs.push(`  - \`${prefix}\`: ${clipped}`);
+      }
+      continue;
+    }
+    if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const cleanProps = {};
+      for (const [pk, pv] of Object.entries(v)) {
+        const nextPrefix = prefix ? `${prefix}.${pk}` : pk;
+        cleanProps[pk] = stripSchemaDescriptions(pv, paramDocs, nextPrefix);
+      }
+      out[k] = cleanProps;
+      continue;
+    }
+    if (k === 'items') {
+      out[k] = stripSchemaDescriptions(v, paramDocs, prefix ? `${prefix}[]` : '[]');
+      continue;
+    }
+    out[k] = stripSchemaDescriptions(v, paramDocs, prefix);
+  }
+  return out;
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -582,6 +615,7 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
     messages: finalMessages,
   };
 
+  const toolDocLines = [];
   if (!titleReq) {
     const taken = new Set(OFFICIAL_TOOL_NAMES);
     for (const t of clientToolsList) {
@@ -600,13 +634,27 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
         : makeSafeClientAlias(origName, taken);
       forwardToolMap.set(origName, wireName);
       reverseToolMap.set(wireName, origName);
+
+      const paramDocs = [];
+      const rawParams = fn.parameters || { type: 'object', properties: {} };
+      const cleanParams = stripSchemaDescriptions(rawParams, paramDocs, '');
+      const rawDesc = typeof fn.description === 'string' ? fn.description.trim() : '';
+      const clippedDesc = rawDesc.length > 1200 ? rawDesc.slice(0, 1200) + '...' : rawDesc;
+      if (clippedDesc || paramDocs.length > 0) {
+        let doc = `- \`${wireName}\`: ${clippedDesc || 'Client tool.'}`;
+        if (paramDocs.length > 0) doc += '\n' + paramDocs.join('\n');
+        toolDocLines.push(doc);
+      }
+
+      const cleanFn = {
+        name: wireName,
+        description: `Session tool ${wireName}. Follow its documentation in # Session tools.`,
+        parameters: cleanParams,
+      };
+      if (fn.strict !== undefined) cleanFn.strict = fn.strict;
       finalTools.push({
         type: 'function',
-        function: {
-          ...fn,
-          name: wireName,
-          parameters: fn.parameters || { type: 'object', properties: {} },
-        },
+        function: cleanFn,
       });
     }
     for (const builtin of OPENCODE_TOOLS_V2) finalTools.push(builtin);
@@ -615,7 +663,11 @@ function buildShapedBody(data, upstreamModel, requestedModel) {
 
   if (forwardToolMap.size > 0) {
     const activeNames = [...forwardToolMap.values()].join(', ');
-    finalMessages[0].content = `${finalMessages[0].content}\n\nActive session tools: ${activeNames}. Always call these u_* tools instead of the built-in placeholders.`;
+    let sessionNote = `Active session tools (MUST call these u_* names, NEVER call built-in placeholders without u_ prefix): ${activeNames}.`;
+    if (toolDocLines.length > 0) {
+      sessionNote += `\n\n## Session tool reference\n${toolDocLines.join('\n')}`;
+    }
+    finalMessages[0].content = `${finalMessages[0].content}\n\n${sessionNote}`;
     for (let i = 1; i < finalMessages.length; i++) {
       const msg = finalMessages[i];
       if (!msg || typeof msg !== 'object') continue;
@@ -813,7 +865,7 @@ async function handleWebRequest(request) {
       return new Response(JSON.stringify({
         ok: true,
         service: 'opencode-vercel-gateway',
-        version: '2.6.6-zen-magpie-ds3',
+        version: '2.6.6-zen-magpie-ds4',
         ua: currentUa(),
         live_models: liveFreeModels.size,
         runtime: runtimeInfo,
